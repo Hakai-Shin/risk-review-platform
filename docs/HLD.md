@@ -1,7 +1,7 @@
 # High-Level Design
 ## Risk Review Platform — AI-Assisted KYC/AML Compliance & Case Management
 
-**Version**: 1.0
+**Version**: 1.1
 **Date**: June 2026
 **Status**: Draft
 
@@ -28,6 +28,34 @@
 17. [Observability](#17-observability)
 18. [Key Design Decisions](#18-key-design-decisions)
 19. [Technology Stack](#19-technology-stack)
+
+---
+
+> **Personal Project Build Scope**
+>
+> This document describes the full production architecture for the Risk Review Platform. The personal project hosted in this repository implements a pragmatic subset suitable for a single developer:
+>
+> **What this project implements:**
+> - Modular monolith (single deployable binary) with internal package boundaries that mirror the service decomposition — domain isolation without 5-service operational overhead
+> - Single Cloud SQL (PostgreSQL) instance — no read replica
+> - Cloud Pub/Sub with simplified single-topic fan-out for async risk analysis triggering
+> - Vertex AI / Gemini integration with versioned prompts (the core differentiating feature)
+> - Full case state machine with optimistic concurrency control
+> - Transactional outbox pattern for reliable event publishing
+> - DB-backed idempotency table (no Redis dependency)
+> - Single IAM service account
+> - Structured logging with Cloud Trace correlation IDs
+> - Unit tests (domain logic) + integration tests (PostgreSQL + Pub/Sub emulator)
+>
+> **Deferred to production scale:**
+> - 5 independent microservices → collapsed into modular monolith packages
+> - Redis / Memorystore → replaced by DB-backed idempotency table
+> - Per-service IAM service accounts → single shared service account
+> - Read replica routing → single primary instance
+> - Monthly audit log partitioning → standard table with indexes
+> - Consumer-driven contract tests (Pact) → omitted
+> - Chaos / fault injection test suite → omitted
+> - Cloud Armor WAF → standard API Gateway JWT auth only
 
 ---
 
