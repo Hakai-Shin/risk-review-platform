@@ -1,7 +1,7 @@
 # High-Level Design
 ## Risk Review Platform — AI-Assisted KYC/AML Compliance & Case Management
 
-**Version**: 0.7
+**Version**: 1.0
 **Date**: June 2026
 **Status**: Draft
 
@@ -26,6 +26,8 @@
 15. [API Versioning](#15-api-versioning)
 16. [Security Architecture](#16-security-architecture)
 17. [Observability](#17-observability)
+18. [Key Design Decisions](#18-key-design-decisions)
+19. [Technology Stack](#19-technology-stack)
 
 ---
 
@@ -801,3 +803,81 @@ All services emit JSON-structured logs. Required fields: `service`, `severity`, 
 | Case intake API availability | 99.9% |
 | Risk analysis completion < 2 min | 95% of cases |
 | Audit event write lag < 30s | 99% of events |
+
+---
+
+## 18. Key Design Decisions
+
+### ADR-001 — Async risk analysis via message queue (not synchronous RPC)
+
+**Decision**: Document Service publishes a `document.uploaded` event; Risk Analysis Service consumes it asynchronously.
+
+**Rationale**: LLM calls take 10–30 seconds. Holding an HTTP connection open for this duration degrades user experience, ties document upload success to LLM availability, and blocks service concurrency slots. Async decoupling means a Risk Analysis outage does not affect document uploads — events queue up and drain when the service recovers.
+
+**Trade-off**: The case has no risk score immediately after document upload. The UI shows `ANALYSIS_IN_PROGRESS` and polls or uses server-sent events to refresh.
+
+---
+
+### ADR-002 — Transactional outbox for event reliability
+
+**Decision**: Events are written to an `outbox` table in the same transaction as business data, then relayed to the message queue by a separate process.
+
+**Alternatives considered**: (a) Publish to queue and write to DB as independent operations; (b) Event sourcing — use the queue as the primary store and derive DB state from events.
+
+**Rationale**: Option (a) has a dual-write failure window. Option (b) introduces significant complexity for compliance reporting queries (compliance managers need rich SQL-style queries over case data). The outbox pattern gives at-least-once delivery tied to the database commit without event sourcing complexity.
+
+---
+
+### ADR-003 — Optimistic locking over pessimistic for state transitions
+
+**Decision**: Case state transitions use a `version` column CAS update, not `SELECT FOR UPDATE`.
+
+**Rationale**: Conflicts (two analysts claiming the same case simultaneously) are rare. Pessimistic locking holds a database connection for the full HTTP request duration, capping throughput under load. Optimistic locking is conflict-free on the hot path and handles the rare conflict with a 409 Conflict response and client retry.
+
+---
+
+### ADR-004 — PostgreSQL over a document/NoSQL store
+
+**Decision**: PostgreSQL is the system of record for all structured case data.
+
+**Rationale**: KYC/AML workflows require ACID transactions for state machine transitions. Compliance reporting queries require multi-column filtering and aggregation that would require multiple NoSQL queries or denormalised duplicates. PostgreSQL's partition pruning on the audit table and column-level encryption via `pgcrypto` are production-ready.
+
+**Trade-off**: Requires capacity planning and connection pool management. Horizontal write scaling would require sharding (not needed at current volumes).
+
+---
+
+### ADR-005 — Separate schema per service within one database instance
+
+**Decision**: Each service owns its own PostgreSQL schema; services never query across schema boundaries.
+
+**Rationale**: Strict schema ownership enforces domain boundaries and allows schema evolution without cross-team coordination. A single database instance reduces operational overhead for single-tenant deployment. If any service needs independent scaling later, its schema can be migrated to a dedicated instance by changing the connection string only.
+
+---
+
+### ADR-006 — Cursor-based pagination over offset pagination
+
+**Decision**: All list endpoints return an opaque cursor token, not `page` + `offset`.
+
+**Rationale**: Offset pagination becomes incorrect under concurrent mutations — a new case inserted at page 1 while an analyst is on page 2 causes page 3 results to skip one row. In a compliance queue where missing a case is a business risk, stable pagination is not optional. Cursor-based pagination (keyed on `(created_at, id)`) is stable under concurrent inserts and deletes.
+
+---
+
+## 19. Technology Stack
+
+| Concept | Technology |
+|---|---|
+| Container compute | Google Cloud Run |
+| Relational database | Google Cloud SQL — PostgreSQL 15 |
+| Message queue / event bus | Google Cloud Pub/Sub |
+| Object storage | Google Cloud Storage |
+| LLM inference | Google Vertex AI — Gemini 1.5 Pro |
+| Cache / idempotency store | Google Cloud Memorystore (Redis 7) |
+| API gateway | Google Cloud API Gateway |
+| Secret management | Google Secret Manager |
+| Encryption key management | Google Cloud KMS (CMEK) |
+| Edge security / WAF | Google Cloud Armor |
+| Monitoring, logging, tracing | Google Cloud Monitoring · Cloud Logging · Cloud Trace |
+| Container registry | Google Artifact Registry |
+| CI/CD | Google Cloud Build |
+| Identity & access control | Google Cloud IAM + Workload Identity Federation |
+| Application runtime | Go 1.22 — statically compiled, minimal container image |
