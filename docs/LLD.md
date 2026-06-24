@@ -1,7 +1,7 @@
 # Low-Level Design
 ## Risk Review Platform — AI-Assisted KYC/AML Compliance & Case Management
 
-**Version**: 0.4
+**Version**: 0.5
 **Date**: June 2026
 **Status**: Draft
 
@@ -23,6 +23,8 @@
 2. [Case Management Service](#2-case-management-service)
 3. [Document Service](#3-document-service)
 4. [Risk Analysis Service](#4-risk-analysis-service)
+5. [Audit Service](#5-audit-service)
+6. [Notification Service](#6-notification-service)
 
 ---
 
@@ -474,3 +476,108 @@ Every analysis record stores full provenance for regulatory defence:
 | `document_ids[]` | Exact set of documents analysed — enables re-analysis when new documents are added |
 | `raw_llm_response` | Full model output JSON — enables human review of model reasoning |
 | `confidence` | Model-reported confidence — enables filtering of low-confidence analyses for human review |
+
+---
+
+## 5. Audit Service
+
+### 5.1 Responsibilities
+
+- Subscribe to all event topics (case-events, document-events, analysis-events)
+- Write every consumed event as an immutable audit record
+- Serve read-only audit log queries for compliance reporting
+
+### 5.2 Consumer Design
+
+The Audit Service is a **pure consumer** — it never publishes events, never makes external API calls (other than the database write), and has no synchronous HTTP endpoints beyond the audit query API.
+
+```go
+// internal/consumer/consumer.go
+
+type AuditConsumer struct {
+    auditRepo        AuditRepository
+    idempotencyStore IdempotencyStore
+}
+
+func (c *AuditConsumer) Handle(ctx context.Context, msg *pubsub.Message) {
+    defer msg.Ack() // always ack; do not let poison messages block the subscription
+
+    var envelope EventEnvelope
+    if err := json.Unmarshal(msg.Data, &envelope); err != nil {
+        log.Error(ctx, "malformed event envelope; discarding", "message_id", msg.ID)
+        return // ack to prevent infinite redelivery of unparseable messages
+    }
+
+    key := fmt.Sprintf("audit:%s", envelope.EventID)
+    if c.idempotencyStore.Exists(ctx, key) {
+        return // already processed; ack silently
+    }
+
+    if err := c.auditRepo.Insert(ctx, toAuditRecord(envelope)); err != nil {
+        msg.Nack() // transient DB error; let Pub/Sub retry
+        log.Error(ctx, "failed to write audit record", "event_id", envelope.EventID, "error", err)
+        return
+    }
+
+    c.idempotencyStore.Set(ctx, key, 24*time.Hour)
+}
+```
+
+**Poison message handling**: A permanently unparseable message is ACKed (not NACKed) to prevent infinite redelivery. The DLQ is monitored by ops; the audit query can identify gaps if needed.
+
+### 5.3 Audit Query API
+
+```
+GET /v1/audit?entity_id={uuid}&entity_type=CASE&from=2026-06-01T00:00:00Z&to=2026-06-30T23:59:59Z&cursor=&limit=100
+
+Response 200:
+{
+  "events": [
+    {
+      "id": "uuid",
+      "event_type": "case.status_changed",
+      "entity_type": "CASE",
+      "entity_id": "uuid",
+      "actor_id": "analyst@company.com",
+      "actor_type": "HUMAN",
+      "action": "TRANSITION",
+      "before_state": { "status": "PENDING_REVIEW" },
+      "after_state":  { "status": "UNDER_REVIEW" },
+      "occurred_at": "2026-06-24T10:30:00Z"
+    }
+  ],
+  "next_cursor": "opaque-cursor-string"
+}
+```
+
+The query uses partition pruning — `from`/`to` timestamps target only relevant monthly partition(s), keeping query time constant regardless of total table size.
+
+---
+
+## 6. Notification Service
+
+### 6.1 Responsibilities
+
+- Subscribe to `case.status_changed` and `analysis.completed` events
+- Determine which notification rules apply based on event type and case metadata
+- Dispatch email notifications via an external email API
+- Deduplicate notifications idempotently
+
+### 6.2 Notification Rules
+
+```go
+var notificationRules = []NotificationRule{
+    {EventType: "case.status_changed", ToStatus: "UNDER_REVIEW",
+     Recipient: RecipientAssignedAnalyst, Template: "case-claimed"},
+    {EventType: "analysis.completed",
+     Recipient: RecipientAssignedAnalyst, Template: "analysis-ready"},
+    {EventType: "case.status_changed", ToStatus: "ESCALATED",
+     Recipient: RecipientSeniorAnalystQueue, Template: "case-escalated"},
+    {EventType: "case.critical_escalation",
+     Recipient: RecipientComplianceManager, Template: "critical-escalation"},
+}
+```
+
+### 6.3 Idempotency
+
+Deduplication key: `notify:{event_id}:{recipient}`. If the same event is delivered twice, the second delivery finds the key in the idempotency store and returns without dispatching a duplicate notification.
