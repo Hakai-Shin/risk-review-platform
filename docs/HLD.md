@@ -1,7 +1,7 @@
 # High-Level Design
 ## Risk Review Platform — AI-Assisted KYC/AML Compliance & Case Management
 
-**Version**: 0.6
+**Version**: 0.7
 **Date**: June 2026
 **Status**: Draft
 
@@ -21,6 +21,11 @@
 10. [Caching Strategy](#10-caching-strategy)
 11. [Database Indexing Strategy](#11-database-indexing-strategy)
 12. [Consistency Model](#12-consistency-model)
+13. [Partial Failure Handling](#13-partial-failure-handling)
+14. [Rate Limiting](#14-rate-limiting)
+15. [API Versioning](#15-api-versioning)
+16. [Security Architecture](#16-security-architecture)
+17. [Observability](#17-observability)
 
 ---
 
@@ -649,3 +654,150 @@ The API response for case detail always includes the latest `risk_analysis` reco
 ### Audit Log Consistency
 
 Audit events are written by the Audit Service after consuming from the queue. The queue guarantees at-least-once delivery with retry, so every event will eventually be written. The audit log may lag behind live state by seconds but will be complete. For compliance queries (which are retrospective), this is acceptable.
+
+---
+
+## 13. Partial Failure Handling
+
+### The Problem: Dual Write
+
+The most dangerous failure pattern in this architecture is a **dual write** — a service successfully writes to the database but then fails before publishing the event. Example:
+
+1. Risk Analysis Service writes `risk_analyses` row → success
+2. Risk Analysis Service publishes `analysis.completed` event → **process crashes**
+3. Case Management Service never receives the event → case stuck in `ANALYSIS_IN_PROGRESS` forever
+
+### Solution: Transactional Outbox Pattern
+
+Every service that publishes events writes the event to an `outbox` table **within the same database transaction** as the business data. A separate relay process reads unpublished rows and publishes them to the message queue.
+
+```
+Service transaction (atomic):
+  BEGIN
+    INSERT INTO risk_analyses (...) VALUES (...)
+    INSERT INTO outbox (event_type, payload, published) VALUES ('analysis.completed', {...}, false)
+  COMMIT
+
+Outbox relay (separate process, polling every 500ms):
+  SELECT * FROM outbox WHERE published = false ORDER BY created_at LIMIT 100
+  FOR EACH row → publish to message queue → mark published = true
+```
+
+This guarantees at-least-once event delivery tied to the database commit. If the relay crashes between publish and marking delivered, the queue receives the event twice — consumers handle this via idempotency keys.
+
+### Other Failure Scenarios
+
+| Failure | Mitigation |
+|---|---|
+| LLM API unavailable | Exponential backoff; Pub/Sub retries after back-pressure clears; DLQ + ops alert after max retries |
+| Database primary unavailable | Services return 503; Pub/Sub holds events; auto-recover after failover |
+| State transition crash mid-write | PostgreSQL transaction rolls back atomically; no partial state written |
+| Analyst submits duplicate decision | Optimistic lock rejects second write with 409 Conflict |
+
+---
+
+## 14. Rate Limiting
+
+Rate limiting is enforced at the API gateway. Services trust that requests arriving from the gateway have passed rate checks.
+
+### Limits by Actor and Endpoint
+
+| Actor / Endpoint | Limit | Window | Rationale |
+|---|---|---|---|
+| Customer Portal — case creation | 10 req/min | Per API key | Prevent bulk automated submission |
+| Customer Portal — document upload URL | 50 req/min | Per API key | 7 docs × burst allowance |
+| Analyst — all endpoints | 200 req/min | Per IAM principal | Protect against runaway automation |
+| Manager — audit log queries | 30 req/min | Per IAM principal | Audit queries are expensive (range scans) |
+| Risk Analysis — LLM calls | 3 concurrent / instance | Per service instance | LLM quota protection; enforced in-process |
+
+### Algorithm: Token Bucket
+
+The gateway uses a **token bucket** per (principal, endpoint group). Token bucket handles burst traffic naturally — an analyst inactive for 30 seconds accumulates tokens and can make 30 rapid requests without hitting the limit, which matches real usage patterns (claim a case, open docs, submit decision in quick succession).
+
+On limit exceeded: HTTP 429 with `Retry-After` header (seconds until window resets).
+
+---
+
+## 15. API Versioning
+
+### Strategy: URI Path Versioning
+
+The API version is embedded in the URL path (`/v1/`, `/v2/`). Unambiguous, easy to route in the gateway, visible in browser history and curl sessions — which matters for compliance investigations.
+
+### Evolution Rules
+
+| Change Type | Policy |
+|---|---|
+| Add optional request field | Non-breaking; deploy without version bump |
+| Add response field | Non-breaking; existing clients ignore unknown fields |
+| Remove or rename field | Breaking → new version (`/v2/`) required |
+| Remove an endpoint | Deprecate in current version → 6-month notice → remove in next major |
+
+Deprecated endpoints return:
+```
+Deprecation: true
+Sunset: Sat, 01 Jan 2027 00:00:00 GMT
+Link: <https://docs.internal/api/migration-v1-v2>; rel="deprecation"
+```
+
+---
+
+## 16. Security Architecture
+
+### Authentication
+
+All API requests carry a signed JWT issued by the identity provider. The API gateway validates signature and expiry before forwarding. Service-to-service calls use workload identity — short-lived tokens derived from the service's identity, rotated automatically. No long-lived API keys or passwords in application code.
+
+### Authorisation
+
+Role-based access enforced at two levels:
+1. **API Gateway (coarse-grained)** — rejects requests to endpoints the caller's role cannot access
+2. **Service layer (fine-grained)** — enforces row-level rules (e.g. analyst can only claim cases from their assigned queue)
+
+| Role | Case Access | Actions |
+|---|---|---|
+| `analyst` | Own queue only | Claim, view, decide (LOW/MEDIUM cases) |
+| `senior-analyst` | Escalation queue + assigned cases | All analyst actions; decide on HIGH/CRITICAL |
+| `compliance-manager` | All cases (read-only) | View audit log; configure policies; trigger manual retry |
+
+### Data Protection
+
+- Documents at rest: encrypted with customer-managed encryption keys (CMEK)
+- PII columns (`subject_name`, `subject_id`): AES-256 encrypted at column level; raw PII never written to disk unencrypted
+- All data in transit: TLS 1.3 enforced at the edge and on all internal connections
+- Secrets: fetched at runtime from a dedicated secret store; no credentials in code, env vars, or container images
+
+### Network Isolation
+
+Services are not publicly addressable — only the API gateway has a public-facing load balancer IP. A web application firewall sits in front enforcing OWASP rule sets, IP allowlisting for the customer portal, and DDoS protection.
+
+---
+
+## 17. Observability
+
+### Structured Logging
+
+All services emit JSON-structured logs. Required fields: `service`, `severity`, `trace_id`, `span_id`, `correlation_id`, `message`. PII is never logged.
+
+### Metrics
+
+| Metric | Service | Alert Condition |
+|---|---|---|
+| `case_transitions_total` (counter) | Case Mgmt | — |
+| `case_transition_conflict_rate` | Case Mgmt | > 10% over 5 min |
+| `analysis_latency_ms` (histogram) | Risk Analysis | p99 > 60,000 ms |
+| `analysis_error_rate` (rate) | Risk Analysis | > 5% over 5 min |
+| `dlq_message_count` (gauge) | All | > 0 |
+| `pending_review_queue_depth` (gauge) | Case Mgmt | > 200 for 10 min |
+
+### Distributed Tracing
+
+`correlation_id` is propagated through every Pub/Sub event attribute and every inter-service HTTP header, producing a trace that spans the full lifecycle: document upload → event publish → LLM call → case update → audit write.
+
+### SLOs
+
+| SLO | Target |
+|---|---|
+| Case intake API availability | 99.9% |
+| Risk analysis completion < 2 min | 95% of cases |
+| Audit event write lag < 30s | 99% of events |
