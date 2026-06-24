@@ -1,7 +1,7 @@
 # Low-Level Design
 ## Risk Review Platform — AI-Assisted KYC/AML Compliance & Case Management
 
-**Version**: 0.7
+**Version**: 1.0
 **Date**: June 2026
 **Status**: Draft
 
@@ -28,6 +28,9 @@
 7. [Shared Infrastructure](#7-shared-infrastructure)
 8. [Database Schema (Full)](#8-database-schema-full)
 9. [LLM Prompt Design](#9-llm-prompt-design)
+10. [IAM Policy Design](#10-iam-policy-design)
+11. [Error Handling Contract](#11-error-handling-contract)
+12. [Testing Strategy](#12-testing-strategy)
 
 ---
 
@@ -907,3 +910,120 @@ var analysisResponseSchema = &jsonschema.Schema{
     },
 }
 ```
+
+---
+
+## 10. IAM Policy Design
+
+### 10.1 Service Accounts
+
+| Service Account | Permissions |
+|---|---|
+| `sa-case-mgmt` | Cloud SQL (case schema read/write); Pub/Sub Publisher (case-events) |
+| `sa-document-svc` | Cloud Storage (write `docs/` prefix); Cloud SQL (documents schema read/write); Pub/Sub Publisher (document-events) |
+| `sa-risk-analysis` | Cloud SQL (risk_analysis schema read/write); Vertex AI Predictor; Pub/Sub Subscriber (document-events); Pub/Sub Publisher (analysis-events) |
+| `sa-audit-svc` | Cloud SQL (audit_logs INSERT ONLY); Pub/Sub Subscriber (all topics) |
+| `sa-notify-svc` | Pub/Sub Subscriber (case-events, analysis-events); Secret Manager (read email API key) |
+
+### 10.2 Human Roles
+
+```
+roles/risk-review.analyst:
+  - cases.list (own queue)
+  - cases.get
+  - cases.claim
+  - cases.decide (LOW/MEDIUM cases)
+  - documents.view (own cases)
+
+roles/risk-review.senior-analyst:
+  - inherits risk-review.analyst
+  - cases.list (escalation queue)
+  - cases.decide (any risk level)
+
+roles/risk-review.manager:
+  - cases.list (all)
+  - cases.get (all)
+  - audit.query
+  - analysis.retry
+```
+
+### 10.3 Database Permissions
+
+The audit service account is granted INSERT on `audit_logs` only — no UPDATE, DELETE, or SELECT beyond designated audit query roles. This is enforced at the PostgreSQL role level, not application logic. Even a compromised audit service cannot alter past records.
+
+---
+
+## 11. Error Handling Contract
+
+### 11.1 HTTP Error Format (RFC 9457)
+
+```json
+{
+  "type": "https://platform.internal/errors/{error-slug}",
+  "title": "Human-readable error title",
+  "status": 409,
+  "detail": "Specific detail about what went wrong",
+  "instance": "/v1/cases/01921f7b-4c22-7d3a-8e41-f0c3a2d1b5e9",
+  "trace_id": "abc123def456",
+  "extensions": {
+    "current_version": 8,
+    "retry_after_seconds": 30
+  }
+}
+```
+
+### 11.2 Error Code Reference
+
+| HTTP Status | Error Slug | Cause |
+|---|---|---|
+| 400 | `invalid-request` | Missing required fields, invalid enum value |
+| 401 | `unauthenticated` | Missing or invalid JWT |
+| 403 | `forbidden` | Valid JWT but insufficient role |
+| 404 | `not-found` | Case, document, or analysis does not exist |
+| 409 | `version-conflict` | Optimistic lock failure; client should refresh and retry |
+| 409 | `case-already-claimed` | Another analyst claimed the case first |
+| 409 | `invalid-transition` | Requested state transition not permitted from current state |
+| 422 | `checksum-mismatch` | Document upload checksum does not match |
+| 429 | `rate-limit-exceeded` | Too many requests; includes `retry_after_seconds` |
+| 503 | `service-unavailable` | Upstream dependency temporarily unavailable; safe to retry |
+
+### 11.3 Client Retry Guidance
+
+| Error | Retry? | Notes |
+|---|---|---|
+| 4xx (except 409 conflict, 429) | No | Client error; retrying with same input will fail again |
+| 409 version-conflict | Yes | Refresh resource with GET, then resubmit with current version |
+| 429 | Yes, after `retry_after_seconds` | Use value from response |
+| 503 | Yes, exponential backoff | Service temporarily unavailable; safe to retry |
+
+---
+
+## 12. Testing Strategy
+
+### 12.1 Unit Tests
+
+- **Domain logic** (state machine, queue routing, risk factor parsing): pure functions, no mocks, 100% coverage target
+- **HTTP handlers**: use `httptest.NewRecorder`; mock the service layer via interface
+- **LLM adapter**: mock the Vertex AI client; test prompt assembly and response parsing
+- **Outbox relay**: mock the Pub/Sub publisher; assert correct messages published for each DB row
+
+### 12.2 Integration Tests
+
+- **Repository tests**: run against a real PostgreSQL instance (Docker Compose in CI); test OCC, indexes, and idempotency key behaviour
+- **Pub/Sub consumer tests**: use the Pub/Sub emulator; test NACK on DB failure, idempotency on duplicate delivery
+- **End-to-end flow test**: full case lifecycle from creation → document upload → analysis (mocked LLM) → review → decision; validates state machine, outbox events, and audit records
+
+### 12.3 Load Tests
+
+- **Target**: 3× peak throughput (300 API req/min, 45 document uploads/min, 6 LLM analyses/min)
+- **Tool**: k6 with staged ramp-up
+- **Success criteria**: p99 latency within NFR targets; zero 5xx responses during steady state
+
+### 12.4 Key Failure Scenario Tests
+
+| Scenario | Test Method | Expected Behaviour |
+|---|---|---|
+| LLM returns 429 | Inject mock 429 | Circuit breaker opens; messages NACKed; retry after reset timeout |
+| Outbox relay crash | Kill relay goroutine | Events accumulate in outbox; relay restarts and drains without duplicates (idempotency) |
+| Pub/Sub message delivered twice | Publish same message ID twice | Consumer detects idempotency key; second delivery is a no-op |
+| Two analysts claim same case simultaneously | Concurrent POST /claim | One succeeds (200); other gets 409 with current claimer |
