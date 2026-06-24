@@ -1,7 +1,7 @@
 # Low-Level Design
 ## Risk Review Platform — AI-Assisted KYC/AML Compliance & Case Management
 
-**Version**: 0.3
+**Version**: 0.4
 **Date**: June 2026
 **Status**: Draft
 
@@ -22,6 +22,7 @@
 1. [Service Overview](#1-service-overview)
 2. [Case Management Service](#2-case-management-service)
 3. [Document Service](#3-document-service)
+4. [Risk Analysis Service](#4-risk-analysis-service)
 
 ---
 
@@ -346,3 +347,130 @@ This function is called on every successful upload confirmation and is idempoten
 | Download URL | GET | 5 minutes | Short expiry limits exposure if URL is leaked |
 
 Signed URLs are generated using the service's own credentials. No other service can generate document URLs.
+
+---
+
+## 4. Risk Analysis Service
+
+### 4.1 Responsibilities
+
+- Subscribe to `document.all_required_uploaded` events
+- Assemble the analysis payload (document metadata + subject info + document content)
+- Call the LLM API with a pinned, versioned prompt
+- Parse and validate the structured JSON response against a schema
+- Persist the full analysis record with provenance (model ID, prompt version, raw LLM output)
+- Update the case risk score via the Case Management Service REST API
+- Handle LLM failures with retries; route to DLQ after exhausting attempts
+
+### 4.2 LLM Adapter (Ports and Adapters)
+
+The domain layer calls a `RiskAnalysisPort` interface. The production adapter targets Vertex AI; a mock is used in tests. Swapping providers requires changing only the adapter.
+
+```go
+// ports/ports.go
+
+type RiskAnalysisPort interface {
+    Analyse(ctx context.Context, req AnalysisRequest) (*AnalysisResult, error)
+}
+
+type AnalysisRequest struct {
+    CaseID        uuid.UUID
+    SubjectType   string
+    Documents     []DocumentContent
+    PromptVersion string
+}
+
+type AnalysisResult struct {
+    RiskScore         float64
+    RiskLevel         string
+    ComplianceSummary string
+    MissingDocuments  []string
+    RiskFactors       []RiskFactor
+    RecommendedAction string
+    Confidence        float64
+    RawResponse       json.RawMessage
+    ProcessingTimeMs  int
+}
+```
+
+### 4.3 Retry Strategy
+
+The Risk Analysis Service implements **circuit-breaker + exponential backoff** for LLM calls:
+
+```
+Per-delivery attempt:
+  Attempt 1: immediate
+  Attempt 2: wait 5s
+  Attempt 3: wait 20s
+  (max 3 attempts per Pub/Sub delivery)
+
+Pub/Sub delivery retries: 5 total
+Combined max LLM calls per message: 15 before DLQ
+```
+
+The circuit breaker opens after 5 consecutive LLM failures within a 60-second window. While open, incoming messages are immediately NACKed (triggering Pub/Sub redelivery backoff) rather than queued inside the process — this prevents memory pressure and lets the message queue manage backpressure.
+
+```go
+// adapters/vertexai/circuit_breaker.go
+
+type CircuitBreaker struct {
+    mu              sync.Mutex
+    failureCount    int
+    lastFailureTime time.Time
+    state           State // CLOSED, OPEN, HALF_OPEN
+    threshold       int
+    resetTimeout    time.Duration
+}
+
+func (cb *CircuitBreaker) Allow() bool {
+    cb.mu.Lock()
+    defer cb.mu.Unlock()
+    switch cb.state {
+    case StateClosed:
+        return true
+    case StateOpen:
+        if time.Since(cb.lastFailureTime) > cb.resetTimeout {
+            cb.state = StateHalfOpen
+            return true
+        }
+        return false
+    case StateHalfOpen:
+        return true
+    }
+    return false
+}
+```
+
+### 4.4 Concurrency Control
+
+Each instance processes up to 5 concurrent LLM requests, enforced via a buffered semaphore channel:
+
+```go
+type Worker struct {
+    sem chan struct{}
+}
+
+func NewWorker(concurrency int) *Worker {
+    return &Worker{sem: make(chan struct{}, concurrency)}
+}
+
+func (w *Worker) Process(ctx context.Context, msg *pubsub.Message) {
+    w.sem <- struct{}{}
+    defer func() { <-w.sem }()
+    // ... process message
+}
+```
+
+With 2 minimum instances × 5 concurrent = 10 simultaneous analyses at baseline. At peak (8 instances × 5) = 40.
+
+### 4.5 Analysis Provenance
+
+Every analysis record stores full provenance for regulatory defence:
+
+| Field | Purpose |
+|---|---|
+| `model_id` | Exact model version — enables regression analysis if the model is updated |
+| `prompt_version` | Semver of the prompt template — enables audit of which prompt produced a given score |
+| `document_ids[]` | Exact set of documents analysed — enables re-analysis when new documents are added |
+| `raw_llm_response` | Full model output JSON — enables human review of model reasoning |
+| `confidence` | Model-reported confidence — enables filtering of low-confidence analyses for human review |
