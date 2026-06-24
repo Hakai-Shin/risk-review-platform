@@ -1,7 +1,7 @@
 # Low-Level Design
 ## Risk Review Platform — AI-Assisted KYC/AML Compliance & Case Management
 
-**Version**: 0.6
+**Version**: 0.7
 **Date**: June 2026
 **Status**: Draft
 
@@ -26,6 +26,8 @@
 5. [Audit Service](#5-audit-service)
 6. [Notification Service](#6-notification-service)
 7. [Shared Infrastructure](#7-shared-infrastructure)
+8. [Database Schema (Full)](#8-database-schema-full)
+9. [LLM Prompt Design](#9-llm-prompt-design)
 
 ---
 
@@ -687,3 +689,221 @@ GET /readyz    → readiness probe (200 only if DB connection pool is reachable)
 ```
 
 A new instance failing its readiness probe does not receive requests, preventing cold-start errors from reaching users.
+
+---
+
+## 8. Database Schema (Full)
+
+```sql
+-- ============================================================
+-- CASE MANAGEMENT SERVICE SCHEMA
+-- ============================================================
+
+CREATE TYPE case_status AS ENUM (
+    'SUBMITTED', 'DOCS_RECEIVED', 'ANALYSIS_IN_PROGRESS',
+    'ANALYSIS_COMPLETE', 'ANALYSIS_ERROR', 'PENDING_REVIEW',
+    'UNDER_REVIEW', 'APPROVED', 'REJECTED', 'ESCALATED',
+    'ESCALATION_REVIEW', 'PENDING_ADDITIONAL_INFO'
+);
+CREATE TYPE subject_type AS ENUM ('INDIVIDUAL', 'CORPORATE');
+CREATE TYPE risk_level   AS ENUM ('LOW', 'MEDIUM', 'HIGH', 'CRITICAL');
+CREATE TYPE actor_type   AS ENUM ('HUMAN', 'SERVICE');
+
+CREATE TABLE cases (
+    id               UUID         PRIMARY KEY DEFAULT gen_random_uuid(),
+    reference_number VARCHAR(20)  UNIQUE NOT NULL,
+    subject_type     subject_type NOT NULL,
+    subject_name     BYTEA        NOT NULL,      -- AES-256 encrypted
+    subject_id       BYTEA        NOT NULL,      -- AES-256 encrypted
+    status           case_status  NOT NULL DEFAULT 'SUBMITTED',
+    risk_score       DECIMAL(5,2),
+    risk_level       risk_level,
+    assigned_to      VARCHAR(255),
+    created_at       TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    updated_at       TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    version          INTEGER      NOT NULL DEFAULT 1
+);
+CREATE INDEX idx_cases_queue ON cases (status, assigned_to, created_at DESC);
+CREATE INDEX idx_cases_risk  ON cases (status, risk_level, created_at DESC);
+
+CREATE TABLE case_status_history (
+    id          UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+    case_id     UUID        NOT NULL REFERENCES cases(id),
+    from_status case_status,
+    to_status   case_status NOT NULL,
+    actor_id    VARCHAR(255) NOT NULL,
+    actor_type  actor_type  NOT NULL,
+    reason      TEXT,
+    metadata    JSONB,
+    occurred_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX idx_case_history_case ON case_status_history (case_id, occurred_at);
+
+CREATE TABLE outbox (
+    id           UUID         PRIMARY KEY DEFAULT gen_random_uuid(),
+    topic        VARCHAR(100) NOT NULL,
+    event_type   VARCHAR(100) NOT NULL,
+    payload      JSONB        NOT NULL,
+    published    BOOLEAN      NOT NULL DEFAULT false,
+    published_at TIMESTAMPTZ,
+    created_at   TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    UNIQUE (case_id, event_type)   -- prevents duplicate completion events
+);
+CREATE INDEX idx_outbox_unpublished ON outbox (created_at) WHERE published = false;
+
+-- ============================================================
+-- DOCUMENT SERVICE SCHEMA
+-- ============================================================
+
+CREATE TYPE doc_status AS ENUM ('PENDING', 'UPLOADED', 'VERIFIED', 'REJECTED');
+
+CREATE TABLE documents (
+    id              UUID         PRIMARY KEY DEFAULT gen_random_uuid(),
+    case_id         UUID         NOT NULL,
+    document_type   VARCHAR(60)  NOT NULL,
+    storage_uri     TEXT         NOT NULL,
+    file_name       VARCHAR(255) NOT NULL,
+    content_type    VARCHAR(100),
+    file_size_bytes BIGINT,
+    checksum_sha256 CHAR(64),
+    status          doc_status   NOT NULL DEFAULT 'PENDING',
+    uploaded_by     VARCHAR(255) NOT NULL,
+    created_at      TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+CREATE INDEX idx_documents_case      ON documents (case_id, created_at);
+CREATE INDEX idx_documents_case_type ON documents (case_id, document_type);
+
+-- ============================================================
+-- RISK ANALYSIS SERVICE SCHEMA
+-- ============================================================
+
+CREATE TYPE recommended_action AS ENUM ('APPROVE', 'ESCALATE', 'REJECT', 'REQUEST_DOCS');
+
+CREATE TABLE risk_analyses (
+    id                 UUID         PRIMARY KEY DEFAULT gen_random_uuid(),
+    case_id            UUID         NOT NULL,
+    document_ids       UUID[]       NOT NULL,
+    model_id           VARCHAR(100) NOT NULL,
+    prompt_version     VARCHAR(20)  NOT NULL,
+    risk_score         DECIMAL(5,2) NOT NULL,
+    risk_level         risk_level   NOT NULL,
+    compliance_summary TEXT         NOT NULL,
+    missing_documents  TEXT[],
+    risk_factors       JSONB        NOT NULL,
+    recommended_action recommended_action,
+    confidence         DECIMAL(4,3),
+    raw_llm_response   JSONB,
+    processing_time_ms INTEGER,
+    created_at         TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+CREATE INDEX idx_analyses_case ON risk_analyses (case_id, created_at DESC);
+
+-- ============================================================
+-- AUDIT SERVICE SCHEMA
+-- ============================================================
+
+CREATE TABLE audit_logs (
+    id           UUID         NOT NULL DEFAULT gen_random_uuid(),
+    event_type   VARCHAR(100) NOT NULL,
+    entity_type  VARCHAR(50)  NOT NULL,
+    entity_id    UUID         NOT NULL,
+    actor_id     VARCHAR(255) NOT NULL,
+    actor_type   actor_type   NOT NULL,
+    action       VARCHAR(100) NOT NULL,
+    before_state JSONB,
+    after_state  JSONB,
+    metadata     JSONB,
+    created_at   TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+) PARTITION BY RANGE (created_at);
+
+CREATE TABLE audit_logs_2026_06 PARTITION OF audit_logs
+    FOR VALUES FROM ('2026-06-01') TO ('2026-07-01');
+
+CREATE INDEX idx_audit_entity  ON audit_logs (entity_type, entity_id, created_at);
+CREATE INDEX idx_audit_actor   ON audit_logs (actor_id, created_at);
+CREATE INDEX idx_audit_created ON audit_logs (created_at);
+
+-- ============================================================
+-- SHARED: IDEMPOTENCY KEYS
+-- ============================================================
+
+CREATE TABLE idempotency_keys (
+    key        VARCHAR(255) PRIMARY KEY,
+    service    VARCHAR(100) NOT NULL,
+    created_at TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    expires_at TIMESTAMPTZ  NOT NULL
+);
+CREATE INDEX idx_idempotency_expiry ON idempotency_keys (expires_at);
+```
+
+---
+
+## 9. LLM Prompt Design
+
+### 9.1 Prompt Versioning
+
+Prompts are stored as versioned files in the repository under `prompts/`. The active version is configured via environment variable. The prompt version is recorded with every analysis for audit and regression purposes.
+
+```
+prompts/
+├── v1.0.0/
+│   ├── system.txt
+│   └── user_template.txt
+└── v1.1.0/
+    ├── system.txt
+    └── user_template.txt
+```
+
+### 9.2 System Prompt (v1.0.0)
+
+```
+You are a senior KYC/AML compliance analyst with expertise in regulatory requirements
+for financial institutions. Your role is to analyse identity documents and assess the
+compliance risk of a customer onboarding case.
+
+You must be objective, evidence-based, and conservative: when evidence is ambiguous,
+err toward higher risk.
+
+You must respond with ONLY a JSON object matching the exact schema below.
+
+Output schema:
+{
+  "risk_score": <integer 0-100>,
+  "risk_level": <"LOW" | "MEDIUM" | "HIGH" | "CRITICAL">,
+  "compliance_summary": <string, 2-4 sentences, plain English>,
+  "missing_documents": [<document_type_string>, ...],
+  "risk_factors": [
+    {
+      "factor": <string, e.g. "PEP_EXPOSURE" | "HIGH_RISK_JURISDICTION" | "EXPIRED_DOCUMENT">,
+      "severity": <"LOW" | "MEDIUM" | "HIGH">,
+      "evidence": <string, direct quote or observation from documents>
+    }
+  ],
+  "recommended_action": <"APPROVE" | "ESCALATE" | "REJECT" | "REQUEST_DOCS">,
+  "confidence": <float 0.0-1.0>
+}
+
+Risk score calibration:
+  0-30:   Low risk. Documents complete, consistent, no adverse flags.
+  31-70:  Medium risk. Minor inconsistencies or one moderate risk factor.
+  71-90:  High risk. Significant risk factors present; senior review required.
+  91-100: Critical risk. Strong adverse indicators; immediate escalation required.
+```
+
+### 9.3 Response Validation
+
+The LLM response is validated against a JSON schema before persisting. Validation failures are treated as transient errors and trigger a retry. After 3 consecutive validation failures for the same case, the case transitions to `ANALYSIS_ERROR` and an ops alert fires.
+
+```go
+var analysisResponseSchema = &jsonschema.Schema{
+    Type: "object",
+    Required: []string{"risk_score", "risk_level", "compliance_summary",
+                        "risk_factors", "recommended_action", "confidence"},
+    Properties: map[string]*jsonschema.Schema{
+        "risk_score":          {Type: "integer", Minimum: ptr(0.0), Maximum: ptr(100.0)},
+        "risk_level":          {Type: "string", Enum: []any{"LOW", "MEDIUM", "HIGH", "CRITICAL"}},
+        "recommended_action":  {Type: "string", Enum: []any{"APPROVE", "ESCALATE", "REJECT", "REQUEST_DOCS"}},
+        "confidence":          {Type: "number", Minimum: ptr(0.0), Maximum: ptr(1.0)},
+    },
+}
+```
