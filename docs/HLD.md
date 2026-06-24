@@ -1,7 +1,7 @@
 # High-Level Design
 ## Risk Review Platform — AI-Assisted KYC/AML Compliance & Case Management
 
-**Version**: 0.5
+**Version**: 0.6
 **Date**: June 2026
 **Status**: Draft
 
@@ -18,6 +18,9 @@
 7. [Data Models](#7-data-models)
 8. [API Design](#8-api-design)
 9. [Event Architecture](#9-event-architecture)
+10. [Caching Strategy](#10-caching-strategy)
+11. [Database Indexing Strategy](#11-database-indexing-strategy)
+12. [Consistency Model](#12-consistency-model)
 
 ---
 
@@ -570,3 +573,79 @@ All events share a common envelope to support uniform processing in consumers:
 | Replay | DLQ messages can be replayed manually after root cause is resolved |
 
 All consumers are idempotent — they check the `idempotency_keys` store for `event_id` before processing and record completion. Effectively exactly-once semantics.
+
+---
+
+## 10. Caching Strategy
+
+### What We Cache
+
+| Data | Cache Key | TTL | Invalidation |
+|---|---|---|---|
+| Analyst queue view (case list by status + assigned_to) | `queue:{role}:{status}:{cursor}` | 30 seconds | Evict on `case.status_changed` event |
+| Case detail (read by analyst) | `case:{caseId}` | 60 seconds | Evict on any mutation to that case |
+| Risk analysis result (read-heavy, immutable once written) | `analysis:{caseId}:latest` | 5 minutes | No proactive eviction; TTL expiry sufficient |
+| Signed download URL (pre-generated for repeat views) | `doc-url:{docId}` | 4 minutes | Do not cache beyond URL expiry (5 min) |
+
+### What We Do Not Cache
+
+- Case status history (always show live data for compliance accuracy)
+- Audit log entries (must always reflect committed records)
+- Document upload signed URLs (single-use; never cache)
+
+### Cache Layer Design
+
+- Cache-aside pattern: read from cache; on miss, read from DB and populate cache
+- No write-through (avoids write amplification on high-contention cases)
+- Cache eviction is best-effort: a stale queue view is tolerable for 30 seconds; the DB is always the source of truth
+
+---
+
+## 11. Database Indexing Strategy
+
+### Query Patterns → Index Decisions
+
+| Query | Columns Indexed | Index Type | Notes |
+|---|---|---|---|
+| Analyst queue: filter by status + assigned_to + created_at | `(status, assigned_to, created_at DESC)` | B-tree composite | Most frequent analyst query |
+| Manager queue: filter by status + risk_level | `(status, risk_level, created_at DESC)` | B-tree composite | Escalation queue view |
+| Documents for a case | `(case_id, created_at)` | B-tree | All doc lookups |
+| Latest risk analysis for a case | `(case_id, created_at DESC)` | B-tree | Covered by PK + case_id FK index |
+| Audit log by entity | `(entity_type, entity_id, created_at)` | B-tree | Partition-local; each partition ~1M rows/year |
+| Idempotency key expiry cleanup | `(expires_at)` | B-tree | Background job deletes expired rows |
+| Case status history for a case | `(case_id, occurred_at)` | B-tree | Audit trail queries |
+
+### Read Replica
+
+List queries (analyst queue views) and audit log queries are routed to a read replica. Writes and state-transition reads (where consistency matters for optimistic locking) always go to the primary.
+
+---
+
+## 12. Consistency Model
+
+This system operates in a single data-centre region. The CAP theorem tradeoff here is mainly about **consistency vs. availability** in the face of node failures.
+
+### Strong Consistency (CP): Case State Transitions
+
+Case state transitions require strong consistency. Two analysts must not both claim the same case and submit conflicting decisions. We use **optimistic concurrency control** — a `version` column CAS update:
+
+```sql
+UPDATE cases
+   SET status  = $new_status,
+       version = version + 1,
+       updated_at = NOW()
+ WHERE id      = $case_id
+   AND version = $expected_version
+```
+
+Zero rows updated → 409 Conflict. The client refreshes and retries with the new version. All related writes (update case, insert status_history) happen in a single database transaction.
+
+### Eventual Consistency (AP): Risk Score on Case
+
+When risk analysis completes, the `analysis-events` message triggers Case Management Service to update `cases.risk_score`. This update is eventually consistent — there is a window (typically < 1 second after queue delivery) where a case query returns `ANALYSIS_COMPLETE` status but the score field is not yet populated.
+
+The API response for case detail always includes the latest `risk_analysis` record directly, so the UI reads the score from the analysis record — the eventual consistency window is invisible to the end user.
+
+### Audit Log Consistency
+
+Audit events are written by the Audit Service after consuming from the queue. The queue guarantees at-least-once delivery with retry, so every event will eventually be written. The audit log may lag behind live state by seconds but will be complete. For compliance queries (which are retrospective), this is acceptable.
