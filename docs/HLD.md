@@ -1,7 +1,7 @@
 # High-Level Design
 ## Risk Review Platform — AI-Assisted KYC/AML Compliance & Case Management
 
-**Version**: 0.2
+**Version**: 0.3
 **Date**: June 2026
 **Status**: Draft
 
@@ -13,6 +13,8 @@
 2. [Functional Requirements](#2-functional-requirements)
 3. [Non-Functional Requirements](#3-non-functional-requirements)
 4. [Capacity Estimation](#4-capacity-estimation)
+5. [High-Level Architecture](#5-high-level-architecture)
+6. [Case Lifecycle State Machine](#6-case-lifecycle-state-machine)
 
 ---
 
@@ -128,3 +130,154 @@ A 500 GB database disk covers 3+ years with 2× headroom. Object storage is pay-
 | Notification Service | 1 | 3 | lightweight, scale-to-zero eligible |
 | Database | 4 vCPU / 16 GB RAM | — | read replica for list queries |
 | Cache | 1 GB | — | idempotency keys + queue view cache |
+
+---
+
+## 5. High-Level Architecture
+
+The platform follows an **event-driven microservices** pattern. Services do not call each other directly for asynchronous work — they publish events to a message queue and proceed. Synchronous request-response operations use REST APIs through the API gateway.
+
+```
+  ┌──────────────────────────────────────────────────────────────────┐
+  │                         Client Layer                             │
+  │    Analyst UI (browser)          Customer Portal (API client)    │
+  └───────────────────────────────┬──────────────────────────────────┘
+                                  │ HTTPS
+                                  ▼
+                         ┌─────────────────┐
+                         │   Edge Security  │  WAF, DDoS protection,
+                         │   (WAF Layer)    │  IP allowlisting
+                         └────────┬─────────┘
+                                  │
+                         ┌────────▼─────────┐
+                         │   API Gateway    │  JWT auth, rate limiting,
+                         │                  │  TLS termination, routing
+                         └─┬──────┬──────┬──┘
+                           │      │      │
+            ┌──────────────┘      │      └──────────────────┐
+            ▼                     ▼                          ▼
+  ┌─────────────────┐  ┌──────────────────┐  ┌──────────────────────┐
+  │  Case Mgmt Svc  │  │  Document Svc    │  │  Risk Analysis Svc   │
+  │                 │  │                  │  │                      │
+  │  - Case CRUD    │  │  - Signed URLs   │  │  - LLM integration   │
+  │  - State machine│  │  - Doc metadata  │  │  - Risk scoring      │
+  │  - Queue mgmt   │  │  - Upload confirm│  │  - Async consumer    │
+  └────────┬────────┘  └────────┬─────────┘  └──────────┬───────────┘
+           │                    │                        │
+           └────────────────────┴────────────────────────┘
+                                │ publishes events
+                                ▼
+                       ┌─────────────────┐
+                       │  Message Queue  │  at-least-once delivery,
+                       │  (Event Bus)    │  retry + dead-letter queue
+                       └──────┬──────────┘
+                              │ fan-out to subscribers
+                    ┌─────────┴──────────┐
+                    ▼                    ▼
+          ┌──────────────────┐  ┌──────────────────┐
+          │   Audit Service  │  │ Notification Svc │
+          │  (append-only)   │  │  (email/webhook) │
+          └──────────────────┘  └──────────────────┘
+
+  ─────────────────── Storage Layer ───────────────────────
+  ┌──────────────┐   ┌────────────────┐   ┌──────────────┐
+  │  Relational  │   │ Object Storage │   │  Cache Layer │
+  │   Database   │   │  (doc files)   │   │   (Redis)    │
+  └──────────────┘   └────────────────┘   └──────────────┘
+                              ▼
+                     ┌─────────────────┐
+                     │   LLM API /     │
+                     │   AI Inference  │
+                     └─────────────────┘
+```
+
+### Services at a Glance
+
+| Service | Responsibility | Communication |
+|---|---|---|
+| Case Management | Case CRUD, state machine transitions, analyst queue assignment | Sync REST in; async event publish out |
+| Document Service | Signed upload/download URLs, document metadata, upload confirmation | Sync REST in; async event publish out |
+| Risk Analysis | Consumes document events, calls LLM, persists analysis, updates case | Async consumer; sync call to Case Mgmt to update score |
+| Audit Service | Consumes all events; writes append-only audit records | Async consumer only |
+| Notification Service | Consumes case and analysis events; dispatches email/webhook | Async consumer only |
+
+---
+
+## 6. Case Lifecycle State Machine
+
+```
+                    ┌─────────────┐
+                    │  SUBMITTED  │◄──────── (re-entry when additional
+                    └──────┬──────┘           documents are requested)
+                           │
+                           │ all required document types uploaded
+                           ▼
+                  ┌─────────────────┐
+                  │  DOCS_RECEIVED  │
+                  └────────┬────────┘
+                           │
+                           │ message queue triggers async analysis
+                           ▼
+               ┌──────────────────────────┐
+               │   ANALYSIS_IN_PROGRESS   │
+               └───────────┬──────────────┘
+                           │
+               ┌───────────┴──────────────┐
+               │ (LLM success)            │ (retries exhausted)
+               ▼                          ▼
+  ┌──────────────────────┐      ┌──────────────────────┐
+  │   ANALYSIS_COMPLETE  │      │   ANALYSIS_ERROR     │
+  └──────────┬───────────┘      │   (ops alert;        │
+             │                  │    manual retry)      │
+             │ auto-route by    └──────────────────────┘
+             │ risk level
+             ▼
+      ┌───────────────┐
+      │ PENDING_REVIEW│
+      └───────┬───────┘
+              │ analyst claims case
+              ▼
+       ┌──────────────┐
+       │ UNDER_REVIEW │
+       └──┬───────────┘
+          │
+    ┌─────┼───────────────────────────┐
+    │     │                           │
+    ▼     ▼                           ▼
+┌──────┐ ┌──────────────────────┐  ┌─────────────────────────┐
+│APPROV│ │      ESCALATED       │  │  PENDING_ADDITIONAL_INFO│
+│  ED  │ └──────────┬───────────┘  └──────────┬──────────────┘
+└──────┘            │ senior analyst claims    │
+                    ▼                          │ customer uploads docs
+             ┌─────────────────┐               │
+             │ESCALATION_REVIEW│               └──► SUBMITTED (re-entry)
+             └──┬─────────┬────┘
+                │         │
+           ┌────▼──┐   ┌──▼──────┐
+           │APPROV-│   │REJECTED │
+           │  ED   │   └─────────┘
+           └───────┘
+```
+
+**Risk Score → Routing**
+
+| Score Range | Risk Level | Automatic Action |
+|---|---|---|
+| 0 – 30 | LOW | Route to standard analyst queue |
+| 31 – 70 | MEDIUM | Route to standard analyst queue; AI summary flagged |
+| 71 – 90 | HIGH | Auto-escalate to senior analyst queue |
+| 91 – 100 | CRITICAL | Auto-escalate + immediate notification to Compliance Manager |
+
+**Permitted Transitions by Role**
+
+| From → To | Analyst | Senior Analyst | System |
+|---|---|---|---|
+| SUBMITTED → DOCS_RECEIVED | | | ✓ |
+| DOCS_RECEIVED → ANALYSIS_IN_PROGRESS | | | ✓ |
+| ANALYSIS_IN_PROGRESS → ANALYSIS_COMPLETE | | | ✓ |
+| ANALYSIS_COMPLETE → PENDING_REVIEW | | | ✓ |
+| PENDING_REVIEW → UNDER_REVIEW | ✓ | ✓ | |
+| UNDER_REVIEW → APPROVED / REJECTED | ✓ (LOW/MEDIUM) | ✓ (any) | |
+| UNDER_REVIEW → ESCALATED | ✓ | | ✓ (auto, CRITICAL) |
+| ESCALATED → ESCALATION_REVIEW | | ✓ | |
+| UNDER_REVIEW → PENDING_ADDITIONAL_INFO | ✓ | ✓ | |
