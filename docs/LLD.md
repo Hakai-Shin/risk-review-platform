@@ -1,7 +1,7 @@
 # Low-Level Design
 ## Risk Review Platform — AI-Assisted KYC/AML Compliance & Case Management
 
-**Version**: 0.5
+**Version**: 0.6
 **Date**: June 2026
 **Status**: Draft
 
@@ -25,6 +25,7 @@
 4. [Risk Analysis Service](#4-risk-analysis-service)
 5. [Audit Service](#5-audit-service)
 6. [Notification Service](#6-notification-service)
+7. [Shared Infrastructure](#7-shared-infrastructure)
 
 ---
 
@@ -581,3 +582,108 @@ var notificationRules = []NotificationRule{
 ### 6.3 Idempotency
 
 Deduplication key: `notify:{event_id}:{recipient}`. If the same event is delivered twice, the second delivery finds the key in the idempotency store and returns without dispatching a duplicate notification.
+
+---
+
+## 7. Shared Infrastructure
+
+### 7.1 Database Connection Management
+
+All services connect to the database via the **Cloud SQL Auth Proxy** (sidecar container). The proxy handles IAM-based authentication, TLS, and connection encryption — the application connects over a Unix domain socket with no password.
+
+Connection pool configuration (per instance):
+
+| Setting | Value | Rationale |
+|---|---|---|
+| Min connections | 2 | Avoid cold connection on first request |
+| Max connections | 10 | Stay within Cloud SQL instance connection limit |
+| Max idle time | 5 minutes | Release unused connections promptly |
+| Max connection lifetime | 30 minutes | Prevents stale connections after DB failover |
+
+### 7.2 Idempotency Store
+
+The idempotency store is backed by a **PostgreSQL table** (personal project) — no Redis dependency.
+
+```go
+// internal/idempotency/store.go
+
+func (s *DBStore) CheckAndSet(ctx context.Context, key string, ttl time.Duration) (alreadyExists bool, err error) {
+    result, err := s.db.ExecContext(ctx, `
+        INSERT INTO idempotency_keys (key, service, expires_at)
+        VALUES ($1, $2, NOW() + $3::interval)
+        ON CONFLICT (key) DO NOTHING
+    `, key, s.service, ttl.String())
+    if err != nil {
+        return false, err
+    }
+    n, _ := result.RowsAffected()
+    return n == 0, nil // 0 rows inserted = key already existed
+}
+```
+
+### 7.3 Outbox Relay
+
+The outbox relay runs as a goroutine within each publishing service:
+
+```go
+// internal/outbox/relay.go
+
+func (r *Relay) Run(ctx context.Context) {
+    ticker := time.NewTicker(500 * time.Millisecond)
+    defer ticker.Stop()
+
+    for {
+        select {
+        case <-ctx.Done():
+            return
+        case <-ticker.C:
+            if err := r.publishPending(ctx); err != nil {
+                log.Error(ctx, "outbox relay error", "error", err)
+            }
+        }
+    }
+}
+
+func (r *Relay) publishPending(ctx context.Context) error {
+    rows, err := r.db.QueryContext(ctx, `
+        SELECT id, topic, event_type, payload
+          FROM outbox
+         WHERE published = false
+         ORDER BY created_at
+         LIMIT 100
+    `)
+    // publish each row to Pub/Sub, then mark published = true
+}
+```
+
+Processes at most 100 rows per 500ms tick. At 7 events/sec peak throughput, this is well within capacity. Outbox table depth is monitored as a metric.
+
+### 7.4 HTTP Middleware Stack
+
+Every service applies the same middleware chain in order:
+
+```
+Request → [Panic Recovery] → [Request ID] → [Structured Logger] → [JWT Verify] → [RBAC] → [Handler]
+```
+
+```go
+func Chain(handler http.Handler, middlewares ...Middleware) http.Handler {
+    for i := len(middlewares) - 1; i >= 0; i-- {
+        handler = middlewares[i](handler)
+    }
+    return handler
+}
+```
+
+The JWT middleware validates signature against the identity provider's public key set (fetched at startup, refreshed every hour), validates `exp`/`iat`/`aud` claims, and extracts the principal ID and roles into the request context.
+
+### 7.5 Health Check Endpoints
+
+All services expose:
+
+```
+GET /healthz   → liveness probe  (200 always if process is running)
+GET /readyz    → readiness probe (200 only if DB connection pool is reachable)
+```
+
+A new instance failing its readiness probe does not receive requests, preventing cold-start errors from reaching users.
