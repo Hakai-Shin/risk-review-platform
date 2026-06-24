@@ -1,7 +1,7 @@
 # High-Level Design
 ## Risk Review Platform — AI-Assisted KYC/AML Compliance & Case Management
 
-**Version**: 0.4
+**Version**: 0.5
 **Date**: June 2026
 **Status**: Draft
 
@@ -17,6 +17,7 @@
 6. [Case Lifecycle State Machine](#6-case-lifecycle-state-machine)
 7. [Data Models](#7-data-models)
 8. [API Design](#8-api-design)
+9. [Event Architecture](#9-event-architecture)
 
 ---
 
@@ -498,3 +499,74 @@ GET    /v1/audit?entity_id=&entity_type=&actor_id=&from=&to=&cursor=&limit=
   Authorization: Compliance Manager only
   Returns: 200 { events: [...], next_cursor }
 ```
+
+---
+
+## 9. Event Architecture
+
+### 9.1 Topics and Subscriptions
+
+```
+case-events       → Audit Service, Notification Service
+document-events   → Audit Service, Risk Analysis Service
+analysis-events   → Audit Service, Case Mgmt Service (updates risk_score), Notification Service
+dlq-events        → Ops alerting only (no automatic processing)
+```
+
+### 9.2 Event Envelope
+
+All events share a common envelope to support uniform processing in consumers:
+
+```json
+{
+  "event_id":       "01921f7b-4c22-7d3a-8e41-f0c3a2d1b5e9",
+  "event_type":     "case.status_changed",
+  "source_service": "case-management-service",
+  "schema_version": "1.0",
+  "occurred_at":    "2026-06-24T10:30:00.000Z",
+  "correlation_id": "01921f7a-1234-7d3a-8e41-aabbcc001122",
+  "payload": { }
+}
+```
+
+`correlation_id` is set at case creation and propagated through every downstream event, enabling end-to-end traces across services.
+
+### 9.3 Sample Payloads
+
+**case.status_changed**
+```json
+{
+  "case_id": "uuid",
+  "reference_number": "KYC-2026-00042",
+  "from_status": "PENDING_REVIEW",
+  "to_status": "UNDER_REVIEW",
+  "actor_id": "analyst@company.com",
+  "actor_type": "HUMAN",
+  "reason": "Claimed for review"
+}
+```
+
+**analysis.completed**
+```json
+{
+  "case_id": "uuid",
+  "analysis_id": "uuid",
+  "risk_score": 82.4,
+  "risk_level": "HIGH",
+  "recommended_action": "ESCALATE",
+  "missing_documents": []
+}
+```
+
+### 9.4 Delivery and Retry Policy
+
+| Setting | Value |
+|---|---|
+| Delivery guarantee | At-least-once |
+| Max delivery attempts | 5 |
+| Backoff | Exponential: 10s → 20s → 40s → 160s → 600s |
+| Dead-letter topic | `dlq-events` |
+| DLQ alert | Fires on first message received; routed to on-call |
+| Replay | DLQ messages can be replayed manually after root cause is resolved |
+
+All consumers are idempotent — they check the `idempotency_keys` store for `event_id` before processing and record completion. Effectively exactly-once semantics.
