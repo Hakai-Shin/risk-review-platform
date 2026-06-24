@@ -1,7 +1,7 @@
 # High-Level Design
 ## Risk Review Platform — AI-Assisted KYC/AML Compliance & Case Management
 
-**Version**: 0.3
+**Version**: 0.4
 **Date**: June 2026
 **Status**: Draft
 
@@ -15,6 +15,8 @@
 4. [Capacity Estimation](#4-capacity-estimation)
 5. [High-Level Architecture](#5-high-level-architecture)
 6. [Case Lifecycle State Machine](#6-case-lifecycle-state-machine)
+7. [Data Models](#7-data-models)
+8. [API Design](#8-api-design)
 
 ---
 
@@ -281,3 +283,218 @@ The platform follows an **event-driven microservices** pattern. Services do not 
 | UNDER_REVIEW → ESCALATED | ✓ | | ✓ (auto, CRITICAL) |
 | ESCALATED → ESCALATION_REVIEW | | ✓ | |
 | UNDER_REVIEW → PENDING_ADDITIONAL_INFO | ✓ | ✓ | |
+
+---
+
+## 7. Data Models
+
+### 7.1 Entity Relationship Overview
+
+```
+cases 1──────────────────────────────────────────┐
+  │                                              │
+  ├──< documents (1:many)                        │
+  │                                              │
+  ├──< risk_analyses (1:many, latest is active)  │
+  │                                              │
+  └──< case_status_history (1:many)              │
+                                                 │
+audit_logs (references entity_id, not FK) <──────┘
+```
+
+### 7.2 Cases
+
+```sql
+CREATE TYPE case_status AS ENUM (
+    'SUBMITTED', 'DOCS_RECEIVED', 'ANALYSIS_IN_PROGRESS',
+    'ANALYSIS_COMPLETE', 'ANALYSIS_ERROR', 'PENDING_REVIEW',
+    'UNDER_REVIEW', 'APPROVED', 'REJECTED', 'ESCALATED',
+    'ESCALATION_REVIEW', 'PENDING_ADDITIONAL_INFO'
+);
+
+CREATE TYPE subject_type   AS ENUM ('INDIVIDUAL', 'CORPORATE');
+CREATE TYPE risk_level     AS ENUM ('LOW', 'MEDIUM', 'HIGH', 'CRITICAL');
+
+CREATE TABLE cases (
+    id               UUID         PRIMARY KEY DEFAULT gen_random_uuid(),
+    reference_number VARCHAR(20)  UNIQUE NOT NULL,        -- e.g. KYC-2026-00042
+    subject_type     subject_type NOT NULL,
+    subject_name     BYTEA        NOT NULL,               -- AES-256 encrypted PII
+    subject_id       BYTEA        NOT NULL,               -- national ID / company reg; encrypted
+    status           case_status  NOT NULL DEFAULT 'SUBMITTED',
+    risk_score       DECIMAL(5,2),
+    risk_level       risk_level,
+    assigned_to      VARCHAR(255),                        -- IAM principal ID
+    created_at       TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    updated_at       TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    version          INTEGER      NOT NULL DEFAULT 1      -- optimistic concurrency lock
+);
+```
+
+### 7.3 Case Status History
+
+```sql
+CREATE TABLE case_status_history (
+    id           UUID         PRIMARY KEY DEFAULT gen_random_uuid(),
+    case_id      UUID         NOT NULL REFERENCES cases(id),
+    from_status  case_status,
+    to_status    case_status  NOT NULL,
+    actor_id     VARCHAR(255) NOT NULL,                   -- IAM principal
+    actor_type   VARCHAR(20)  NOT NULL,                   -- HUMAN | SERVICE
+    reason       TEXT,
+    metadata     JSONB,
+    occurred_at  TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+```
+
+### 7.4 Documents
+
+```sql
+CREATE TYPE doc_status AS ENUM ('PENDING', 'UPLOADED', 'VERIFIED', 'REJECTED');
+
+CREATE TABLE documents (
+    id               UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+    case_id          UUID        NOT NULL REFERENCES cases(id),
+    document_type    VARCHAR(60) NOT NULL,   -- PASSPORT | UTILITY_BILL | BANK_STATEMENT | ...
+    storage_uri      TEXT        NOT NULL,   -- opaque object storage path
+    file_name        VARCHAR(255) NOT NULL,
+    content_type     VARCHAR(100),
+    file_size_bytes  BIGINT,
+    checksum_sha256  CHAR(64),
+    status           doc_status  NOT NULL DEFAULT 'PENDING',
+    uploaded_by      VARCHAR(255) NOT NULL,  -- IAM principal
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+```
+
+### 7.5 Risk Analyses
+
+```sql
+CREATE TYPE recommended_action AS ENUM ('APPROVE', 'ESCALATE', 'REJECT', 'REQUEST_DOCS');
+
+CREATE TABLE risk_analyses (
+    id                   UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+    case_id              UUID        NOT NULL REFERENCES cases(id),
+    document_ids         UUID[]      NOT NULL,            -- snapshot of docs analysed
+    model_id             VARCHAR(100) NOT NULL,           -- model name + version string
+    prompt_version       VARCHAR(20) NOT NULL,            -- semver; pinned at analysis time
+    risk_score           DECIMAL(5,2) NOT NULL,
+    risk_level           risk_level  NOT NULL,
+    compliance_summary   TEXT        NOT NULL,
+    missing_documents    TEXT[],
+    risk_factors         JSONB       NOT NULL,
+    -- [{"factor": "PEP_EXPOSURE", "severity": "HIGH", "evidence": "..."}]
+    recommended_action   recommended_action,
+    confidence           DECIMAL(4,3),                    -- 0.000 – 1.000
+    raw_llm_response     JSONB,                           -- full model output for audit
+    processing_time_ms   INTEGER,
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+```
+
+### 7.6 Audit Log
+
+```sql
+CREATE TABLE audit_logs (
+    id           UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+    event_type   VARCHAR(100) NOT NULL,       -- e.g. case.status_changed
+    entity_type  VARCHAR(50) NOT NULL,        -- CASE | DOCUMENT | ANALYSIS
+    entity_id    UUID        NOT NULL,
+    actor_id     VARCHAR(255) NOT NULL,
+    actor_type   VARCHAR(20) NOT NULL,        -- HUMAN | SERVICE
+    action       VARCHAR(100) NOT NULL,
+    before_state JSONB,
+    after_state  JSONB,
+    metadata     JSONB,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+) PARTITION BY RANGE (created_at);
+
+-- Monthly partitions created in advance
+CREATE TABLE audit_logs_2026_06 PARTITION OF audit_logs
+    FOR VALUES FROM ('2026-06-01') TO ('2026-07-01');
+```
+
+> The audit service account is granted INSERT on `audit_logs` only. No UPDATE, DELETE, or SELECT beyond designated audit query roles.
+
+### 7.7 Idempotency Keys
+
+```sql
+CREATE TABLE idempotency_keys (
+    key        VARCHAR(255) PRIMARY KEY,        -- "{service}:{event_id}"
+    service    VARCHAR(100) NOT NULL,
+    created_at TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    expires_at TIMESTAMPTZ  NOT NULL
+);
+
+CREATE INDEX ON idempotency_keys (expires_at);  -- for TTL cleanup job
+```
+
+---
+
+## 8. API Design
+
+All APIs accept and return `application/json`. Errors follow RFC 9457 (Problem Details for HTTP APIs). Pagination uses opaque cursor tokens, not numeric offsets (stable under concurrent inserts).
+
+### 8.1 Case Management Service
+
+```
+POST   /v1/cases
+  Body: { subject_type, subject_name, subject_id, required_document_types[] }
+  Returns: 201 { case_id, reference_number, status }
+
+GET    /v1/cases/{caseId}
+  Returns: 200 { case, latest_risk_analysis, documents[] }
+
+GET    /v1/cases?status=&queue=&risk_level=&cursor=&limit=
+  Returns: 200 { items: [case...], next_cursor }
+
+POST   /v1/cases/{caseId}/claim
+  Returns: 200 { case }   or  409 if already claimed
+
+POST   /v1/cases/{caseId}/decisions
+  Body: { action: APPROVE|REJECT|ESCALATE|REQUEST_DOCS, reason, version }
+  Returns: 200 { case }   or  409 on version conflict
+
+GET    /v1/cases/{caseId}/history
+  Returns: 200 { transitions: [status_history...] }
+```
+
+### 8.2 Document Service
+
+```
+POST   /v1/cases/{caseId}/documents
+  Body: { document_type, file_name, content_type, file_size_bytes }
+  Returns: 201 { document_id, upload_url (signed, expires 15 min), expires_at }
+
+PUT    /v1/cases/{caseId}/documents/{docId}/confirm
+  Body: { checksum_sha256 }
+  Returns: 200 { document }
+
+GET    /v1/cases/{caseId}/documents/{docId}/download-url
+  Returns: 200 { url (signed, expires 5 min) }
+
+GET    /v1/cases/{caseId}/documents
+  Returns: 200 { documents: [...] }
+```
+
+### 8.3 Risk Analysis Service
+
+```
+GET    /v1/cases/{caseId}/analyses
+  Returns: 200 { analyses: [...] }
+
+GET    /v1/cases/{caseId}/analyses/{analysisId}
+  Returns: 200 { analysis (full detail including risk_factors, raw response) }
+
+POST   /v1/cases/{caseId}/analyses/retry
+  Authorization: Compliance Manager only
+  Returns: 202 { message: "Analysis queued" }
+```
+
+### 8.4 Audit Service
+
+```
+GET    /v1/audit?entity_id=&entity_type=&actor_id=&from=&to=&cursor=&limit=
+  Authorization: Compliance Manager only
+  Returns: 200 { events: [...], next_cursor }
+```
