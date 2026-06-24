@@ -1,7 +1,7 @@
 # Low-Level Design
 ## Risk Review Platform — AI-Assisted KYC/AML Compliance & Case Management
 
-**Version**: 0.2
+**Version**: 0.3
 **Date**: June 2026
 **Status**: Draft
 
@@ -21,6 +21,7 @@
 
 1. [Service Overview](#1-service-overview)
 2. [Case Management Service](#2-case-management-service)
+3. [Document Service](#3-document-service)
 
 ---
 
@@ -260,3 +261,88 @@ func (r *CaseRepository) ApplyTransitionWithOutbox(ctx context.Context, tx *sql.
     `, uuid.New(), event.Topic, event.Type, event.Payload)
     return err
 }
+
+---
+
+## 3. Document Service
+
+### 3.1 Responsibilities
+
+- Generate pre-signed upload URLs for direct client-to-object-storage uploads
+- Record document metadata on upload confirmation
+- Verify checksum on confirmation to detect in-transit corruption
+- Publish `document.uploaded` events when all required document types for a case are present
+- Generate pre-signed download URLs for analyst document viewing
+
+### 3.2 Upload Flow
+
+The client never uploads through the service — it uploads directly to object storage using a pre-signed URL. The service acts as a metadata coordinator only:
+
+```
+Client                Document Service              Object Storage
+  │                        │                              │
+  │  POST /documents        │                              │
+  │────────────────────────►│                              │
+  │                         │  generate pre-signed PUT URL │
+  │                         │─────────────────────────────►│
+  │                         │◄─────────────────────────────│
+  │                         │  INSERT documents(status=PENDING)
+  │◄────────────────────────│                              │
+  │  201 { doc_id, url }    │                              │
+  │                         │                              │
+  │  PUT {signed_url} (file bytes direct to storage)       │
+  │────────────────────────────────────────────────────────►
+  │◄────────────────────────────────────────────────────────
+  │                         │                              │
+  │  PUT /documents/{id}/confirm                           │
+  │  { checksum_sha256 }    │                              │
+  │────────────────────────►│                              │
+  │                         │  HEAD object (verify exists) │
+  │                         │─────────────────────────────►│
+  │                         │◄─────────────────────────────│
+  │                         │  UPDATE documents SET status=UPLOADED
+  │                         │  check if all required types present
+  │                         │  if yes: publish document.uploaded via outbox
+  │◄────────────────────────│                              │
+  │  200 { document }       │                              │
+```
+
+### 3.3 Checksum Verification
+
+On confirmation, the client-supplied `checksum_sha256` is compared against the object storage HEAD metadata. Mismatch → 422, document status set to `REJECTED`, upload URL invalidated. The client must start a new upload intent.
+
+### 3.4 Required Document Completion Check
+
+```go
+func (s *DocumentService) checkCompletionAndPublish(ctx context.Context, tx *sql.Tx, caseID uuid.UUID) error {
+    required, err := s.caseRepo.GetRequiredDocumentTypes(ctx, caseID)
+    if err != nil {
+        return err
+    }
+    uploaded, err := s.docRepo.GetUploadedDocumentTypes(ctx, tx, caseID)
+    if err != nil {
+        return err
+    }
+
+    if len(setDifference(required, uploaded)) > 0 {
+        return nil // not ready yet; no event
+    }
+
+    return s.outboxRepo.Insert(ctx, tx, OutboxEvent{
+        Topic:   "document-events",
+        Type:    "document.all_required_uploaded",
+        Payload: DocumentsReadyPayload{CaseID: caseID},
+    })
+}
+```
+
+This function is called on every successful upload confirmation and is idempotent — the outbox table has a unique constraint on `(case_id, event_type)` for this event type, preventing duplicate triggers.
+
+### 3.5 Signed URL Configuration
+
+| URL Type | HTTP Method | Expiry | Notes |
+|---|---|---|---|
+| Upload URL | PUT | 15 minutes | Single-use; object storage enforces this |
+| Download URL | GET | 5 minutes | Short expiry limits exposure if URL is leaked |
+
+Signed URLs are generated using the service's own credentials. No other service can generate document URLs.
