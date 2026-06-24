@@ -1,7 +1,7 @@
 # Low-Level Design
 ## Risk Review Platform — AI-Assisted KYC/AML Compliance & Case Management
 
-**Version**: 0.1
+**Version**: 0.2
 **Date**: June 2026
 **Status**: Draft
 
@@ -20,6 +20,7 @@
 ## Table of Contents
 
 1. [Service Overview](#1-service-overview)
+2. [Case Management Service](#2-case-management-service)
 
 ---
 
@@ -97,3 +98,165 @@ This follows a **ports and adapters (hexagonal)** architecture. Domain logic has
 | Risk Analysis | `internal/riskanalysis` | LLM integration, scoring, provenance |
 | Audit Service | `internal/audit` | Append-only event consumer and log writer |
 | Notification Service | `internal/notification` | Email/webhook dispatch on case events |
+
+---
+
+## 2. Case Management Service
+
+### 2.1 Responsibilities
+
+- Own the `cases` and `case_status_history` tables
+- Enforce all state machine transition rules
+- Maintain analyst assignment queues
+- Apply escalation routing rules based on risk score
+- Publish `case.status_changed` events via the outbox pattern
+- Consume `analysis.completed` events to update `risk_score` and `risk_level` on a case
+
+### 2.2 State Machine Implementation
+
+The state machine is the core domain object — implemented as a pure function. Given the current status and the requested transition, it returns the new status or an error. No infrastructure, no DB, fully unit-testable.
+
+```go
+// domain/case.go
+
+type Status string
+
+const (
+    StatusSubmitted             Status = "SUBMITTED"
+    StatusDocsReceived          Status = "DOCS_RECEIVED"
+    StatusAnalysisInProgress    Status = "ANALYSIS_IN_PROGRESS"
+    StatusAnalysisComplete      Status = "ANALYSIS_COMPLETE"
+    StatusAnalysisError         Status = "ANALYSIS_ERROR"
+    StatusPendingReview         Status = "PENDING_REVIEW"
+    StatusUnderReview           Status = "UNDER_REVIEW"
+    StatusApproved              Status = "APPROVED"
+    StatusRejected              Status = "REJECTED"
+    StatusEscalated             Status = "ESCALATED"
+    StatusEscalationReview      Status = "ESCALATION_REVIEW"
+    StatusPendingAdditionalInfo Status = "PENDING_ADDITIONAL_INFO"
+)
+
+type Transition struct {
+    From      Status
+    To        Status
+    AllowedBy []ActorType
+}
+
+var permittedTransitions = []Transition{
+    {StatusSubmitted, StatusDocsReceived, []ActorType{ActorTypeService}},
+    {StatusDocsReceived, StatusAnalysisInProgress, []ActorType{ActorTypeService}},
+    {StatusAnalysisInProgress, StatusAnalysisComplete, []ActorType{ActorTypeService}},
+    {StatusAnalysisInProgress, StatusAnalysisError, []ActorType{ActorTypeService}},
+    {StatusAnalysisComplete, StatusPendingReview, []ActorType{ActorTypeService}},
+    {StatusPendingReview, StatusUnderReview, []ActorType{ActorTypeHuman}},
+    {StatusUnderReview, StatusApproved, []ActorType{ActorTypeHuman}},
+    {StatusUnderReview, StatusRejected, []ActorType{ActorTypeHuman}},
+    {StatusUnderReview, StatusEscalated, []ActorType{ActorTypeHuman, ActorTypeService}},
+    {StatusEscalated, StatusEscalationReview, []ActorType{ActorTypeHuman}},
+    {StatusEscalationReview, StatusApproved, []ActorType{ActorTypeHuman}},
+    {StatusEscalationReview, StatusRejected, []ActorType{ActorTypeHuman}},
+    {StatusUnderReview, StatusPendingAdditionalInfo, []ActorType{ActorTypeHuman}},
+    {StatusEscalationReview, StatusPendingAdditionalInfo, []ActorType{ActorTypeHuman}},
+    {StatusPendingAdditionalInfo, StatusSubmitted, []ActorType{ActorTypeService}},
+}
+
+func (c *Case) Transition(to Status, actor Actor) error {
+    for _, t := range permittedTransitions {
+        if t.From == c.Status && t.To == to && t.allowedFor(actor.Type) {
+            c.Status = to
+            c.Version++
+            return nil
+        }
+    }
+    return ErrInvalidTransition{From: c.Status, To: to}
+}
+```
+
+The state machine is tested exhaustively with a table-driven test covering every valid and invalid transition for every actor type combination.
+
+### 2.3 Optimistic Concurrency Control
+
+The repository adapter executes transitions as a single atomic SQL statement:
+
+```go
+// adapters/postgres/case_repo.go
+
+func (r *CaseRepository) ApplyTransition(ctx context.Context, caseID uuid.UUID, expectedVersion int, update CaseUpdate) error {
+    result, err := r.db.ExecContext(ctx, `
+        UPDATE cases
+           SET status      = $1,
+               risk_score  = COALESCE($2, risk_score),
+               risk_level  = COALESCE($3, risk_level),
+               assigned_to = COALESCE($4, assigned_to),
+               updated_at  = NOW(),
+               version     = version + 1
+         WHERE id      = $5
+           AND version = $6
+    `, update.Status, update.RiskScore, update.RiskLevel, update.AssignedTo, caseID, expectedVersion)
+
+    if err != nil {
+        return fmt.Errorf("update case: %w", err)
+    }
+    if n, _ := result.RowsAffected(); n == 0 {
+        return ErrVersionConflict{CaseID: caseID, ExpectedVersion: expectedVersion}
+    }
+    return nil
+}
+```
+
+The handler translates `ErrVersionConflict` to HTTP 409 Conflict. The UI retries with a refreshed GET to obtain the current version.
+
+### 2.4 Analyst Queue Assignment
+
+When a case reaches `ANALYSIS_COMPLETE`, it is auto-assigned to a queue based on risk level:
+
+```go
+func assignQueue(riskLevel RiskLevel) Queue {
+    switch riskLevel {
+    case RiskLevelCritical, RiskLevelHigh:
+        return QueueSeniorAnalyst
+    default:
+        return QueueAnalyst
+    }
+}
+```
+
+For `CRITICAL` cases, a separate `case.critical_escalation` event is also published, triggering an immediate notification to the Compliance Manager independently of normal workflow events.
+
+### 2.5 Key API Handler Details
+
+**POST /v1/cases/{caseId}/decisions**
+
+```
+Request:
+{
+  "action": "ESCALATE",
+  "reason": "Subject appears on third-party PEP list referenced in AI analysis",
+  "version": 7
+}
+
+Response 200: { "case": { ...updated case object... } }
+Response 409: version conflict — body includes current_version for client retry
+Response 422: action not permitted for caller's role or current case status
+```
+
+`reason` is mandatory. The service rejects empty strings — this is a compliance requirement, not a convenience check.
+
+### 2.6 Outbox Publisher
+
+After every successful state transition, the repository writes an outbox row in the same transaction:
+
+```go
+func (r *CaseRepository) ApplyTransitionWithOutbox(ctx context.Context, tx *sql.Tx,
+    caseID uuid.UUID, expectedVersion int, update CaseUpdate, event OutboxEvent) error {
+
+    if err := r.applyTransitionTx(ctx, tx, caseID, expectedVersion, update); err != nil {
+        return err
+    }
+
+    _, err := tx.ExecContext(ctx, `
+        INSERT INTO outbox (id, topic, event_type, payload, created_at)
+        VALUES ($1, $2, $3, $4, NOW())
+    `, uuid.New(), event.Topic, event.Type, event.Payload)
+    return err
+}
