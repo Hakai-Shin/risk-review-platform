@@ -1,7 +1,7 @@
 # High-Level Design
 ## Risk Review Platform — AI-Assisted KYC/AML Compliance & Case Management
 
-**Version**: 0.1
+**Version**: 0.2
 **Date**: June 2026
 **Status**: Draft
 
@@ -12,6 +12,7 @@
 1. [Problem Statement](#1-problem-statement)
 2. [Functional Requirements](#2-functional-requirements)
 3. [Non-Functional Requirements](#3-non-functional-requirements)
+4. [Capacity Estimation](#4-capacity-estimation)
 
 ---
 
@@ -66,3 +67,64 @@ The Risk Review Platform automates KYC/AML case intake, applies AI-generated ris
 | **Scalability** | All services scale horizontally; no stateful process on application nodes |
 | **Consistency** | Case state transitions must be atomic (no undefined intermediate states); risk score updates may be eventually consistent |
 | **Observability** | Distributed traces span all services; structured logs emitted by every service; no PII in logs |
+
+---
+
+## 4. Capacity Estimation
+
+### Assumptions
+
+| Parameter | Value |
+|---|---|
+| New cases per day | 1,000 |
+| Documents per case (average) | 7 |
+| Average document file size | 2 MB |
+| Average case metadata payload | 5 KB |
+| Read : Write ratio on case API | 4 : 1 |
+| Case lifecycle events per case | ~20 (audit entries) |
+| Peak hour factor | 3× daily average |
+| Data retention | 7 years (regulatory requirement) |
+
+### Storage Estimation
+
+| Data | Daily Volume | Annual Volume | 7-Year Total |
+|---|---|---|---|
+| Document files (object storage) | 1,000 × 7 × 2 MB = **14 GB** | ~5 TB | ~35 TB |
+| Case + document metadata (DB) | 1,000 × 5 KB = 5 MB | ~2 GB | ~14 GB |
+| Risk analysis records (DB) | 1,000 × 10 KB = 10 MB | ~4 GB | ~28 GB |
+| Audit log records (DB) | 1,000 × 20 × 1 KB = 20 MB | ~7 GB | ~50 GB |
+| **Total DB storage** | ~35 MB | ~13 GB | **~92 GB** |
+| **Total object storage** | ~14 GB | ~5 TB | **~35 TB** |
+
+A 500 GB database disk covers 3+ years with 2× headroom. Object storage is pay-per-use.
+
+### Throughput Estimation
+
+| Operation | Average Rate | Peak Rate (3×) |
+|---|---|---|
+| Case creation | ~0.7/min | ~2/min |
+| Document uploads | ~5/min | ~15/min |
+| Analyst case reads | ~28/min | ~84/min |
+| All API requests | ~34/min | ~100/min |
+| Queue messages published | ~2.3/sec | ~7/sec |
+| LLM analysis calls | ~0.7/min | ~2/min |
+
+### Bandwidth Estimation
+
+| Flow | Rate |
+|---|---|
+| Document uploads (client → object storage) | ~5 docs/min × 2 MB = ~10 MB/min at average |
+| Document downloads (analyst viewer) | ~170 KB/sec average (4× read ratio) |
+| API response payloads | Negligible (JSON, < 50 KB each) |
+
+### Service Sizing
+
+| Component | Min Instances | Max Instances | Notes |
+|---|---|---|---|
+| Case Mgmt Service | 2 | 10 | min-2 eliminates analyst cold-start |
+| Document Service | 1 | 5 | scale-to-zero eligible |
+| Risk Analysis Service | 2 | 8 | LLM calls hold connections 10–30s; concurrency = 5/instance |
+| Audit Service | 1 | 5 | purely async, no latency SLO |
+| Notification Service | 1 | 3 | lightweight, scale-to-zero eligible |
+| Database | 4 vCPU / 16 GB RAM | — | read replica for list queries |
+| Cache | 1 GB | — | idempotency keys + queue view cache |
